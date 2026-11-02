@@ -5,7 +5,7 @@ Object detection / instance segmentation model (torchvision Faster R-CNN / Mask 
 - **One shared model** is trained once (currently on labeled Indiana counties) and stored in S3.
 - **Each state** has its own data and inference pipeline: raw tiles -> canonical chips -> inference -> detections. States share code but never data.
   - **Indiana (IN)** is fully supported.
-  - **Illinois (IL)** is scaffolded. Its imagery source and canonical CRS are placeholders (see [Adding / finishing a state](#adding--finishing-a-state)).
+  - **Illinois (IL)**: imagery from ISGS's 2025 statewide acquisition, fetched only near the NHD mask (see [Illinois imagery](#illinois-imagery)).
 
 Everything state-specific comes from one place, [src/utils/states.py](src/utils/states.py): county lists, FIPS, canonical CRS, imagery source, and every local path and S3 key. No function has a default state, because many county names (Lake, Clark, Jackson, Marion, ... 43 in IN/IL alone) exist in more than one state.
 
@@ -74,8 +74,9 @@ outputs/
 src/utils/
 ├── states.py                      # StateConfig registry (IN, IL) + every path / S3 key + DEFAULT_INFER_CONFIG
 ├── common.py                      # project_root, safe_name, normalize_county_key, HTTP session, imagery-year CSV loader
-├── imagery_sources.py             # per-state raw tile fetcher dispatch (IN -> indiana_cogs; IL -> placeholder)
+├── imagery_sources.py             # per-state raw tile fetcher dispatch (IN -> indiana_cogs; IL -> illinois_isgs)
 ├── indiana_cogs.py                # Indiana ArcGIS tile-footprint service: year selection + 6-inch tile download
+├── illinois_isgs.py               # Illinois ISGS 2025 ImageServers: mask-aware RGB tile download
 ├── prepare_reprojected_tiles.py   # state-aware mosaic-then-reproject canonical chip pipeline, manifests
 ├── prepare_multicounty_training.py
 ├── county_boundaries.py           # TIGER/Line county boundaries (state FIPS required)
@@ -107,6 +108,7 @@ States use different native CRSs (often several per state), but training and inf
    - It is then warped once to the state's canonical CRS at 0.5 ft (`gdalwarp -of VRT -tap -r cubic`). This removes tile-edge slivers.
 4. **Crop chips**:
    - 8192 px chips on a fixed origin-anchored grid are cropped with `gdal_translate -projwin`.
+   - Each raw tile claims the grid cells its footprint touches. A sparse tile can carry a `VALID_WINDOWS` GeoTIFF tag (`col_off,row_off,width,height;...`) so it only claims cells touching its filled windows (used by IL's mask-aware fetch).
    - They are cached in S3 by `(epsg, row, col)`.
    - Fully blank cache hits are re-cropped rather than trusted.
 5. **Border invalidation**: when a county with no local raw tiles joins a CRS group that already has chips, chips within one chip-width of its tiles are force-regenerated.
@@ -222,12 +224,17 @@ nohup python -u scripts/run_statewide_inference.py --state IN \
    - Optional imagery-year pins: `{STATE}/training_county_imagery_years.csv` (`County,Data Year`).
 4. **Notebook:** copy `notebooks/pipeline_IN.ipynb` to `pipeline_{STATE}.ipynb` and set `STATE`.
 
-**Illinois TODO:**
-- Choose a `canonical_crs` (e.g. a State Plane ftUS zone).
-- Implement the IL imagery fetcher.
-- Upload `IL/nhd_mask/nhd_mask_il.*`.
+### Illinois imagery
 
-Until the first two are done, IL chip prep stops with a clear `NotImplementedError` and never touches the Indiana service.
+- **Source:** ISGS "Illinois 911 Aerial Acquisition" (2025, 6-inch). The only access is 8 ArcGIS ImageServers, `IL_Blk{1-4}_{East|West}_2025`. East services are natively EPSG:3435 and West services EPSG:3436.
+- **Canonical CRS:** EPSG:3435 (NAD83 / Illinois East ftUS).
+- **What is fetched** (`src/utils/illinois_isgs.py`):
+  - Lossless RGB only. Inference never reads NIR, so IL chips are 3-band (IN chips are 4-band).
+  - Only 1000 ft blocks within 300 ft of the NHD mask, about 30-40% of the area. Inference only scores windows touching the mask, so detections are unaffected.
+  - Each 5000 ft source tile is written as one sparse GeoTIFF (`il2025_{epsg}_{name}.tif`, nodata 0). Unfetched blocks read as NoData.
+- **Why:** the ISGS server tops out around 20 Mpx/s in aggregate. Concurrency is capped at `MAX_CONCURRENT_REQUESTS`.
+- **Coverage gap:** Chicago-area counties were not flown (Cook, DuPage and Lake 0%; McHenry, Will and Kane under 5%; Kendall about 20%). They yield few or no tiles.
+- **Re-fetching:** to fetch farther from waterways, raise `MASK_BUFFER_FT`. Tiles written with a different buffer are re-fetched automatically.
 
 ---
 

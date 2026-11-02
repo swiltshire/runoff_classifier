@@ -61,6 +61,7 @@ import numpy as np
 import rasterio
 from botocore.exceptions import ClientError
 from rasterio.warp import transform_bounds
+from rasterio.windows import Window
 from tqdm import tqdm
 
 from utils import states
@@ -496,14 +497,33 @@ def _needed_cells_for_tiles(
     causing this group to also claim (and generate a genuinely-blank chip
     for) a canonical cell that's really covered by the other group.
     Computing per-tile means each group only ever claims cells its own tiles
-    actually touch."""
+    actually touch. Likewise, a sparse tile tagged with VALID_WINDOWS (see
+    tile_data_bounds) only claims cells its filled windows touch."""
     cells: Set[Tuple[int, int]] = set()
     for p in tiles:
-        with rasterio.open(p) as ds:
-            b = ds.bounds
-        canon_bounds = _bounds_to_canonical(ctx, (b.left, b.bottom, b.right, b.top), epsg_code, buffer_chips=buffer_chips)
-        cells.update(grid_cells_for_bounds(ctx, canon_bounds))
+        for b in tile_data_bounds(p):
+            canon_bounds = _bounds_to_canonical(ctx, b, epsg_code, buffer_chips=buffer_chips)
+            cells.update(grid_cells_for_bounds(ctx, canon_bounds))
     return cells
+
+VALID_WINDOWS_TAG = "VALID_WINDOWS"
+
+def tile_data_bounds(tile_path: Path) -> List[Tuple[float, float, float, float]]:
+    """Native-CRS (left, bottom, right, top) rectangles holding a raw tile's
+    data. Sparse tiles (e.g. IL's mask-aware fetch) list their filled pixel
+    windows in a VALID_WINDOWS tag ("col_off,row_off,width,height;..."); any
+    other tile is taken to be fully covered."""
+    with rasterio.open(tile_path) as ds:
+        spec = ds.tags().get(VALID_WINDOWS_TAG)
+        if not spec:
+            b = ds.bounds
+            return [(b.left, b.bottom, b.right, b.top)]
+        out = []
+        for item in spec.split(";"):
+            col_off, row_off, width, height = (int(v) for v in item.split(","))
+            left, bottom, right, top = ds.window_bounds(Window(col_off, row_off, width, height))
+            out.append((left, bottom, right, top))
+        return out
 
 def chip_bounds(ctx: ChipContext, row: int, col: int) -> Tuple[float, float, float, float]:
     chip_units = ctx.chip_size_px * CANONICAL_RES

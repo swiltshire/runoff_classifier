@@ -124,8 +124,13 @@ STATES = {
     ),
     "IL": StateConfig(
         code="IL", name="Illinois", fips="17", counties=_IL_COUNTIES,
-        canonical_crs=None,      # TODO: choose once the IL imagery has been investigated
-        imagery_source=None,     # TODO: implement an IL fetcher in utils/imagery_sources.py
+        # NAD83 / Illinois East (ftUS) - native CRS of the ISGS East services;
+        # West-zone tiles (EPSG:3436) are warped into it. Must stay fixed once
+        # IL chips exist.
+        canonical_crs="EPSG:3435",
+        # ISGS 2025 statewide 6-inch, RGB, fetched only near the NHD mask
+        # (see utils/illinois_isgs.py). Chicago-area counties not covered.
+        imagery_source="illinois_isgs",
     ),
 }
 

@@ -22,8 +22,15 @@ def _indiana_gis(county: str, dest_dir: Path, *, max_workers: int, imagery_year:
     return download_6in_tiles(county, dest_dir, max_workers=max_workers, imagery_year=imagery_year)
 
 
+def _illinois_isgs(county: str, dest_dir: Path, *, max_workers: int, imagery_year: Optional[int]) -> Dict:
+    from utils.illinois_isgs import download_6in_tiles
+
+    return download_6in_tiles(county, dest_dir, max_workers=max_workers, imagery_year=imagery_year)
+
+
 _FETCHERS = {
     "indiana_gis": _indiana_gis,
+    "illinois_isgs": _illinois_isgs,
 }
 
 
