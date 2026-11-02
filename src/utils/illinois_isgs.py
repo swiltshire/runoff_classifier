@@ -9,9 +9,10 @@ Source layout: the imagery is only published as 8 ArcGIS ImageServers (4 blocks
 x East/West State Plane zone); there is no bulk file download, and the
 services' `download` operation errors server-side. Each catalog item is a
 5000 x 5000 ft tile (10000 x 10000 px) on the IL State Plane tile grid,
-natively in EPSG:3435 (East services) or EPSG:3436 (West services). The item
-`Name` encodes the tile's lower-left corner in thousands of feet: "10001555"
--> x 1000000..1005000, y 1555000..1560000.
+natively in EPSG:3435 (East services) or EPSG:3436 (West services). A tile's
+position comes from its footprint, snapped to the 5000 ft grid. The item
+`Name` is NOT parsed: it is "{xmin/1000}{ymin/1000:04d}" without zero
+padding of x (e.g. "9451355" -> x 945000), so its length varies.
 
 What we fetch (the server tops out around 20 Mpx/s in aggregate, so we fetch as
 little as possible):
@@ -98,17 +99,16 @@ class TileJob:
     epsg: int
     object_id: int
     name: str
+    xmin: float  # native feet, on the 5000 ft grid
+    ymin: float
 
     @property
     def origin(self) -> Tuple[float, float]:
-        """(xmin, ymin) in native feet, from the item name."""
-        if len(self.name) != 8 or not self.name.isdigit():
-            raise ValueError(f"unexpected ISGS tile name {self.name!r} ({self.service} #{self.object_id})")
-        return int(self.name[:4]) * 1000.0, int(self.name[4:]) * 1000.0
+        return self.xmin, self.ymin
 
     @property
     def filename(self) -> str:
-        return f"il{IMAGERY_YEAR}_{self.epsg}_{self.name}.tif"
+        return f"il{IMAGERY_YEAR}_{self.epsg}_{int(self.xmin) // 1000:04d}{int(self.ymin) // 1000:04d}.tif"
 
     def block_bounds(self, row: int, col: int) -> Tuple[float, float, float, float]:
         """Native-CRS bounds of block (row, col); row 0 is the top (north) row."""
@@ -230,7 +230,9 @@ def _esri_polygon(geom) -> Dict:
 
 def _query_tiles(session: requests.Session, service: str, epsg: int, geom) -> List[Tuple[TileJob, object]]:
     """All primary catalog items of `service` intersecting `geom`, with
-    their footprints (EPSG:4269)."""
+    their footprints (EPSG:4269). Footprints are requested in the native CRS
+    to locate each tile on the 5000 ft grid, then reprojected locally."""
+    import geopandas as gpd
     from shapely.geometry import Polygon
 
     url = f"{SERVICE_BASE}/{service}/ImageServer/query"
@@ -242,24 +244,49 @@ def _query_tiles(session: requests.Session, service: str, epsg: int, geom) -> Li
         "spatialRel": "esriSpatialRelIntersects",
         "outFields": "OBJECTID,Name",
         "returnGeometry": "true",
-        "outSR": 4269,
-        "geometryPrecision": 6,
+        "outSR": epsg,
+        "geometryPrecision": 2,
         "resultRecordCount": QUERY_PAGE,
         "f": "json",
     }
-    out = []
+    jobs: List[TileJob] = []
+    footprints = []
     offset = 0
     while True:
         js = _request_json(session, "POST", url, data={**data, "resultOffset": offset})
         feats = js.get("features", [])
         for f in feats:
             a = f["attributes"]
-            job = TileJob(service, epsg, int(a["OBJECTID"]), str(a["Name"]).strip())
-            out.append((job, Polygon(f["geometry"]["rings"][0]).buffer(0)))
+            fp = Polygon(f["geometry"]["rings"][0]).buffer(0)
+            minx, miny, maxx, maxy = fp.bounds
+            # footprints are stored in Web Mercator server-side, so they come
+            # back a few feet off the grid; snap the centroid instead
+            c = fp.centroid
+            xmin = (c.x // TILE_FT) * TILE_FT
+            ymin = (c.y // TILE_FT) * TILE_FT
+            if (abs(maxx - minx - TILE_FT) > 50 or abs(maxy - miny - TILE_FT) > 50
+                    or abs(minx - xmin) > 50 or abs(miny - ymin) > 50):
+                # not a clean grid square (e.g. clipped footprint): ask for the
+                # raster's own extent, which is authoritative
+                info = _request_json(session, "GET", f"{SERVICE_BASE}/{service}/ImageServer/{a['OBJECTID']}/info",
+                                     params={"f": "json"})
+                ext = info["extent"]
+                xmin, ymin = float(ext["xmin"]), float(ext["ymin"])
+                if (xmin % TILE_FT or ymin % TILE_FT or ext["xmax"] - xmin != TILE_FT
+                        or ext["ymax"] - ymin != TILE_FT or info.get("pixelSizeX") != RES_FT):
+                    raise RuntimeError(
+                        f"{service} #{a['OBJECTID']} ({a['Name']}): extent {ext} is not a "
+                        f"{TILE_FT} ft grid tile at {RES_FT} ft - the ISGS tile layout assumption no longer holds"
+                    )
+            jobs.append(TileJob(service, epsg, int(a["OBJECTID"]), str(a["Name"]).strip(), xmin, ymin))
+            footprints.append(fp)
         offset += len(feats)
         if not feats or not js.get("exceededTransferLimit"):
             break
-    return out
+    if not jobs:
+        return []
+    fps_4269 = gpd.GeoSeries(footprints, crs=epsg).to_crs(4269).values
+    return list(zip(jobs, fps_4269))
 
 
 def select_county_tiles(
@@ -272,11 +299,11 @@ def select_county_tiles(
     session = session or make_session()
     county_geom = county_geom if county_geom is not None else _county_geometry(county)
 
-    by_epsg: Dict[int, Dict[str, Tuple[TileJob, object]]] = {}
+    by_epsg: Dict[int, Dict[Tuple[float, float], Tuple[TileJob, object]]] = {}
     for service, epsg in SERVICES:
         for job, fp in _query_tiles(session, service, epsg, county_geom):
-            # same tile name in two blocks of one zone -> keep one
-            by_epsg.setdefault(epsg, {}).setdefault(job.name, (job, fp))
+            # same grid tile in two blocks of one zone -> keep one
+            by_epsg.setdefault(epsg, {}).setdefault(job.origin, (job, fp))
 
     if not by_epsg:
         return []
@@ -296,7 +323,7 @@ def select_county_tiles(
             if epsg == primary:
                 continue
             selected.extend(job for job, fp in tiles.values() if fp.intersects(gap))
-    return sorted(selected, key=lambda j: (j.epsg, j.name))
+    return sorted(selected, key=lambda j: (j.epsg, j.origin))
 
 
 # ---------------- tile download ----------------

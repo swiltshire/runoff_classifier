@@ -60,8 +60,10 @@
   West = EPSG:3436** (verified via item `/info`). Service-level metadata reports 3857;
   ignore that.
 - Catalog items (`/query`, `Category=1`) are 5000x5000 ft tiles (10000x10000 px) on the
-  state grid. `Name` = `{xmin/1000:04d}{ymin/1000:04d}` in native feet (e.g. `10001555`
-  -> x 1000000-1005000, y 1555000-1560000). Item counts: B1E 4494, B1W 9781, B2E 6702,
+  state grid. Locate them from the footprint (queried in native SR, ~2 ft off due to
+  3857 storage; snap the centroid) or from item `/info` extent. **Don't parse `Name`**:
+  it is `{xmin/1000}{ymin/1000:04d}` with no zero-padding of x, so `9451355` means
+  x=945000 (this broke the first Ford run). Item counts: B1E 4494, B1W 9781, B2E 6702,
   B2W 9204, B3E 6381, B3W 7486, B4E 9104, B4W 6544.
 - Download = `exportImage` with `f=json` (returns an `href` to a rendered file; `f=image`
   returned an HTML error), `bboxSR=imageSR=native`, `size` at 0.5 ft,
