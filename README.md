@@ -196,8 +196,9 @@ nohup python -u scripts/run_statewide_inference.py --state IN \
 ```
 
 - Runs in disk-bounded batches. For each batch: ensure chips (fast path where possible), run inference, then delete local chips and mask caches.
+- While one batch runs inference, the next batch's chips are prepared by a background `prepare_canonical_mosaic.py` process (log `outputs/{STATE}/logs/prefetch_*_batchN.log`). Up to two batches are on local disk at once. Use `--no_prefetch` for strictly sequential batches.
 - Resumable: counties with a final detections gpkg are skipped.
-- Options: `--counties`, `--skip`, `--model`, `--out_dir` (e.g. a separate dir for test runs), `--batch_size`, `--min_free_gb`, `--keep_chips`, `--nproc_per_node`.
+- Options: `--counties`, `--skip`, `--model`, `--out_dir` (e.g. a separate dir for test runs), `--batch_size`, `--min_free_gb`, `--keep_chips`, `--no_prefetch`, `--nproc_per_node`.
 - Inference parameters come from `states.DEFAULT_INFER_CONFIG`, shared with the notebooks.
 
 ---

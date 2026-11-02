@@ -17,7 +17,12 @@ Per batch (default 4 counties) it:
      output dir (resume marker - re-running never redoes finished work);
   2. ensures canonical chips: manifest fast path when the county completed a
      prior ensure run (chips fetched straight from S3, no raw tiles), full
-     mosaic pipeline otherwise;
+     mosaic pipeline otherwise. Batch 1 does this in-process; every later
+     batch's chips are prefetched by a background
+     scripts/prepare_canonical_mosaic.py process (log:
+     outputs/{STATE}/logs/prefetch_*_batchN.log) while the previous batch
+     runs inference, so ISGS/raw-tile downloads overlap GPU work
+     (--no_prefetch restores strictly sequential batches);
   3. runs multi-GPU torch.distributed inference county by county with the
      shared states.DEFAULT_INFER_CONFIG (same as the state pipeline notebooks);
   4. deletes each county's local canonical_tiles/ and mask-cache artifacts
@@ -31,7 +36,9 @@ tiles happen to be on disk already; those get restored from the S3 archive
 when their batch comes up.
 
 A disk preflight aborts (resumably) before starting a batch if free space
-has dropped below --min_free_gb, rather than dying mid-gdal_translate.
+has dropped below --min_free_gb, rather than dying mid-gdal_translate; a
+prefetch is skipped (falling back to that in-line path) under the same
+threshold. With prefetch, up to two batches are on local disk at once.
 """
 
 from __future__ import annotations
@@ -224,7 +231,28 @@ def parse_args():
         "--keep_chips", action="store_true",
         help="don't delete counties' local canonical_tiles after inference",
     )
+    parser.add_argument(
+        "--no_prefetch", action="store_true",
+        help="don't prepare the next batch's chips while the current batch runs inference",
+    )
     return parser.parse_args()
+
+
+def start_prefetch(state: str, batch: list[str], bi: int, max_workers: int) -> tuple[subprocess.Popen, Path]:
+    """Run chip prep for `batch` as a separate process (same logic as
+    ensure_chips_for_batch, via scripts/prepare_canonical_mosaic.py), logging
+    to its own file. A process rather than a thread: chip prep forks worker
+    pools and is memory-heavy, and must not share state with inference."""
+    log_path = states.logs_dir(state) / f"prefetch_{datetime.now().strftime('%Y%m%d_%H%M%S')}_batch{bi}.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable, "-u", str(PROJECT_ROOT / "scripts" / "prepare_canonical_mosaic.py"),
+        "--state", state, "--counties", ",".join(batch), "--max_workers", str(max_workers),
+    ]
+    with open(log_path, "w") as fh:
+        proc = subprocess.Popen(cmd, cwd=PROJECT_ROOT, stdout=fh, stderr=subprocess.STDOUT)
+    log(f"prefetching chips for batch {bi} {batch} in background (pid {proc.pid}, log {log_path})")
+    return proc, log_path
 
 
 def main():
@@ -263,40 +291,75 @@ def main():
     batches = [todo[i:i + args.batch_size] for i in range(0, len(todo), args.batch_size)]
     failures: list[str] = []
     t_start = time.time()
+    # (batch index, process, log path) of the in-flight next-batch chip prep
+    prefetch: tuple[int, subprocess.Popen, Path] | None = None
 
-    for bi, batch in enumerate(batches, 1):
-        log("=" * 70)
-        log(f"BATCH {bi}/{len(batches)}: {batch}")
-        log("=" * 70)
+    try:
+        for bi, batch in enumerate(batches, 1):
+            log("=" * 70)
+            log(f"BATCH {bi}/{len(batches)}: {batch}")
+            log("=" * 70)
 
-        headroom = free_gb(PROJECT_ROOT)
-        log(f"disk preflight: {headroom:.0f} GB free")
-        if headroom < args.min_free_gb:
-            raise SystemExit(
-                f"aborting before batch {bi}: only {headroom:.0f} GB free "
-                f"(< --min_free_gb {args.min_free_gb:.0f}). Free space and re-run "
-                f"this same command - completed counties are skipped automatically."
-            )
+            if prefetch is not None and prefetch[0] == bi:
+                _, proc, prefetch_log = prefetch
+                if proc.poll() is None:
+                    log(f"waiting for batch {bi} chip prefetch (pid {proc.pid})...")
+                rc = proc.wait()
+                prefetch = None
+                if rc != 0:
+                    raise SystemExit(
+                        f"aborting at batch {bi}: chip prefetch exited with code {rc} (see {prefetch_log}). "
+                        f"Fix and re-run this same command - completed counties are skipped automatically."
+                    )
+                log(f"batch {bi} chips ready (prefetched)")
+            else:
+                headroom = free_gb(PROJECT_ROOT)
+                log(f"disk preflight: {headroom:.0f} GB free")
+                if headroom < args.min_free_gb:
+                    raise SystemExit(
+                        f"aborting before batch {bi}: only {headroom:.0f} GB free "
+                        f"(< --min_free_gb {args.min_free_gb:.0f}). Free space and re-run "
+                        f"this same command - completed counties are skipped automatically."
+                    )
+                ensure_chips_for_batch(state, batch, max_workers=args.max_workers)
 
-        ensure_chips_for_batch(state, batch, max_workers=args.max_workers)
+            # overlap the next batch's (download-bound) chip prep with this
+            # batch's (GPU-bound) inference
+            if not args.no_prefetch and bi < len(batches):
+                headroom = free_gb(PROJECT_ROOT)
+                if headroom >= args.min_free_gb:
+                    proc, prefetch_log = start_prefetch(state, batches[bi], bi + 1, args.max_workers)
+                    prefetch = (bi + 1, proc, prefetch_log)
+                else:
+                    log(f"not prefetching batch {bi + 1}: only {headroom:.0f} GB free "
+                        f"(< --min_free_gb {args.min_free_gb:.0f})")
 
-        for county in batch:
-            try:
-                run_inference(state, county, model_path, out_dir, nproc=args.nproc_per_node)
-            except Exception as e:
-                # keep going - one county's failure shouldn't waste the rest of
-                # an unattended overnight run.
-                log(f"\u2717 {county} FAILED: {e}")
-                failures.append(county)
-                # Still reclaim the county's local chips if they're durably
-                # restorable from S3 - otherwise a string of failures silently
-                # accumulates hundreds of GB of kept chips. The retry re-fetches
-                # via the manifest fast path in minutes.
+            for county in batch:
+                try:
+                    run_inference(state, county, model_path, out_dir, nproc=args.nproc_per_node)
+                except Exception as e:
+                    # keep going - one county's failure shouldn't waste the rest of
+                    # an unattended overnight run.
+                    log(f"\u2717 {county} FAILED: {e}")
+                    failures.append(county)
+                    # Still reclaim the county's local chips if they're durably
+                    # restorable from S3 - otherwise a string of failures silently
+                    # accumulates hundreds of GB of kept chips. The retry re-fetches
+                    # via the manifest fast path in minutes.
+                    if not args.keep_chips:
+                        cleanup_county_chips(state, county)
+                    continue
                 if not args.keep_chips:
                     cleanup_county_chips(state, county)
-                continue
-            if not args.keep_chips:
-                cleanup_county_chips(state, county)
+    finally:
+        # don't leave an orphaned chip prep holding the state lock if we abort
+        if prefetch is not None and prefetch[1].poll() is None:
+            log(f"stopping in-flight chip prefetch (pid {prefetch[1].pid}); re-running resumes it")
+            prefetch[1].terminate()
+            try:
+                prefetch[1].wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                prefetch[1].kill()
 
     elapsed_h = (time.time() - t_start) / 3600
     log("=" * 70)

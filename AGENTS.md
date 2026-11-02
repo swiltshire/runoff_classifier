@@ -51,6 +51,13 @@
   - 266 chips (3-band, EPSG:3435, 0 blank). Raw archive 9.5 GB.
   - Inference took 8.9 min and gave 26 detections (15 per 100 sq mi), comparable to hilly IN counties (Ohio, Vermillion).
   - Test output is in `outputs/IL/_test_inference/`, not the real inference dir.
+- Ford end-to-end test (2026-11-02), written to the REAL output dir:
+  - 7556 blocks; chips took 60 min (~10 Mpx/s, ISGS busy). 999 chips, 0 blank.
+  - Inference took 105 min: ~55 min building/caching the two full-res masks (137 + 120 GB .npy), ~51 min on the model.
+  - 1904 detections (392 per 100 sq mi, median score 0.975), in line with Benton/Newton/Jasper IN.
+  - Culverts and tile inlets are proportionally lower than in IN; worth a visual check.
+- Statewide driver now prefetches the next batch's chips during inference (`--no_prefetch` to disable).
+  Estimate ~6-7 days for IL, bounded by inference (~1.75 h/county).
 
 ### IL imagery: ISGS "Illinois 911 Aerial Acquisition" (2025)
 - Page: https://clearinghouse.isgs.illinois.edu/data/imagery/illinois-911-aerial-acquisition/
