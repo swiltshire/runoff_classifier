@@ -58,6 +58,9 @@
   - Culverts and tile inlets are proportionally lower than in IN; worth a visual check.
 - Statewide driver now prefetches the next batch's chips during inference (`--no_prefetch` to disable).
   Estimate ~6-7 days for IL, bounded by inference (~1.75 h/county).
+- Detection gpkgs are NOT uploaded by the driver (same as IN). The user uploads them manually at the
+  end with the "Upload final county detections to S3" cell in `pipeline_{STATE}.ipynb`. The first 11 IL
+  counties (Adams..Champaign + Ford) were uploaded 2026-11-03.
 
 ### IL imagery: ISGS "Illinois 911 Aerial Acquisition" (2025)
 - Page: https://clearinghouse.isgs.illinois.edu/data/imagery/illinois-911-aerial-acquisition/
