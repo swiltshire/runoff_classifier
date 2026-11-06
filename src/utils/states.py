@@ -114,6 +114,24 @@ _IL_COUNTIES = (
     'White', 'Whiteside', 'Will', 'Williamson', 'Winnebago', 'Woodford',
 )
 
+# TIGER 2024 county list (STATEFP 19).
+_IA_COUNTIES = (
+    'Adair', 'Adams', 'Allamakee', 'Appanoose', 'Audubon', 'Benton', 'Black Hawk',
+    'Boone', 'Bremer', 'Buchanan', 'Buena Vista', 'Butler', 'Calhoun', 'Carroll',
+    'Cass', 'Cedar', 'Cerro Gordo', 'Cherokee', 'Chickasaw', 'Clarke', 'Clay',
+    'Clayton', 'Clinton', 'Crawford', 'Dallas', 'Davis', 'Decatur', 'Delaware',
+    'Des Moines', 'Dickinson', 'Dubuque', 'Emmet', 'Fayette', 'Floyd', 'Franklin',
+    'Fremont', 'Greene', 'Grundy', 'Guthrie', 'Hamilton', 'Hancock', 'Hardin',
+    'Harrison', 'Henry', 'Howard', 'Humboldt', 'Ida', 'Iowa', 'Jackson', 'Jasper',
+    'Jefferson', 'Johnson', 'Jones', 'Keokuk', 'Kossuth', 'Lee', 'Linn', 'Louisa',
+    'Lucas', 'Lyon', 'Madison', 'Mahaska', 'Marion', 'Marshall', 'Mills', 'Mitchell',
+    'Monona', 'Monroe', 'Montgomery', 'Muscatine', "O'Brien", 'Osceola', 'Page',
+    'Palo Alto', 'Plymouth', 'Pocahontas', 'Polk', 'Pottawattamie', 'Poweshiek',
+    'Ringgold', 'Sac', 'Scott', 'Shelby', 'Sioux', 'Story', 'Tama', 'Taylor', 'Union',
+    'Van Buren', 'Wapello', 'Warren', 'Washington', 'Wayne', 'Webster', 'Winnebago',
+    'Winneshiek', 'Woodbury', 'Worth', 'Wright',
+)
+
 STATES = {
     "IN": StateConfig(
         code="IN", name="Indiana", fips="18", counties=_IN_COUNTIES,
@@ -131,6 +149,18 @@ STATES = {
         # ISGS 2025 statewide 6-inch, RGB, fetched only near the NHD mask
         # (see utils/illinois_isgs.py). Chicago-area counties not covered.
         imagery_source="illinois_isgs",
+    ),
+    "IA": StateConfig(
+        code="IA", name="Iowa", fips="19", counties=_IA_COUNTIES,
+        # PROVISIONAL: NAD83 / Iowa South (ftUS). EagleView only serves
+        # EPSG:3857, so there is no native zone to match; either Iowa zone
+        # stays within 0.08% scale error statewide. Chip S3 keys don't include
+        # the canonical CRS, so if this changes after IA chips exist, delete
+        # IA/canonical_mosaic/ first.
+        canonical_crs="EPSG:3418",
+        # EagleView WMTS (EVALUATION - Cedar County trial endpoint only; see
+        # utils/iowa_eagleview.py).
+        imagery_source="iowa_eagleview",
     ),
 }
 

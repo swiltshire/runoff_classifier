@@ -6,6 +6,7 @@ Object detection / instance segmentation model (torchvision Faster R-CNN / Mask 
 - **Each state** has its own data and inference pipeline: raw tiles -> canonical chips -> inference -> detections. States share code but never data.
   - **Indiana (IN)** is fully supported.
   - **Illinois (IL)**: imagery from ISGS's 2025 statewide acquisition, fetched only near the NHD mask (see [Illinois imagery](#illinois-imagery)).
+  - **Iowa (IA)**: skeleton, **evaluating** EagleView imagery on a Cedar County trial endpoint (see [Iowa imagery](#iowa-imagery-evaluation)).
 
 Everything state-specific comes from one place, [src/utils/states.py](src/utils/states.py): county lists, FIPS, canonical CRS, imagery source, and every local path and S3 key. No function has a default state, because many county names (Lake, Clark, Jackson, Marion, ... 43 in IN/IL alone) exist in more than one state.
 
@@ -21,6 +22,7 @@ The pipeline runs on SageMaker. Long-running stages have CLI scripts meant to be
 | [train.ipynb](notebooks/train.ipynb) | Train the shared model from labeled counties of `TRAIN_STATE` and upload it to `s3://.../models/{MODEL_NAME}/`. |
 | [pipeline_IN.ipynb](notebooks/pipeline_IN.ipynb) | Indiana inference pipeline. |
 | [pipeline_IL.ipynb](notebooks/pipeline_IL.ipynb) | Illinois inference pipeline (identical to IN except `STATE`; diverge as IL needs). |
+| [pipeline_IA.ipynb](notebooks/pipeline_IA.ipynb) | Iowa inference pipeline (copy of IL; runs inference without `--mask_path` until the IA NHD mask exists). |
 
 ### train.ipynb
 1. **Setup**: `TRAIN_STATE`, `MODEL_NAME`, and the default training counties.
@@ -72,11 +74,12 @@ outputs/
 ### Code
 ```
 src/utils/
-├── states.py                      # StateConfig registry (IN, IL) + every path / S3 key + DEFAULT_INFER_CONFIG
+├── states.py                      # StateConfig registry (IN, IL, IA) + every path / S3 key + DEFAULT_INFER_CONFIG
 ├── common.py                      # project_root, safe_name, normalize_county_key, HTTP session, imagery-year CSV loader
-├── imagery_sources.py             # per-state raw tile fetcher dispatch (IN -> indiana_cogs; IL -> illinois_isgs)
+├── imagery_sources.py             # per-state raw tile fetcher dispatch (IN -> indiana_cogs; IL -> illinois_isgs; IA -> iowa_eagleview)
 ├── indiana_cogs.py                # Indiana ArcGIS tile-footprint service: year selection + 6-inch tile download
 ├── illinois_isgs.py               # Illinois ISGS 2025 ImageServers: mask-aware RGB tile download
+├── iowa_eagleview.py              # Iowa EagleView WMTS (EPSG:3857, z20): layer/year selection + sparse RGB tile download
 ├── prepare_reprojected_tiles.py   # state-aware mosaic-then-reproject canonical chip pipeline, manifests
 ├── prepare_multicounty_training.py
 ├── county_boundaries.py           # TIGER/Line county boundaries (state FIPS required)
@@ -236,6 +239,17 @@ nohup python -u scripts/run_statewide_inference.py --state IN \
 - **Why:** the ISGS server tops out around 20 Mpx/s in aggregate. Concurrency is capped at `MAX_CONCURRENT_REQUESTS`.
 - **Coverage gap:** Chicago-area counties were not flown (Cook, DuPage and Lake 0%; McHenry, Will and Kane under 5%; Kendall about 20%). They yield few or no tiles.
 - **Re-fetching:** to fetch farther from waterways, raise `MASK_BUFFER_FT`. Tiles written with a different buffer are re-fetched automatically.
+
+### Iowa imagery (evaluation)
+
+- **Source:** EagleView (Pictometry CONNECT) orthomosaics over WMTS. The current endpoint is a **trial covering Cedar County only** (2016/2019/2023/2026 layers; the newest is used unless pinned). Statewide imagery has not been purchased.
+- **Endpoint:** the URL embeds an account key, so it is not in the repo. Set `EAGLEVIEW_WMTS_URL` or write it to `data/IA/eagleview_wmts_url.txt` (git-ignored).
+- **Canonical CRS:** EPSG:3418 (NAD83 / Iowa South ftUS), **provisional**. EagleView only serves EPSG:3857, so there is no native zone to match; either Iowa zone stays within 0.08% scale error statewide. Chip S3 keys don't include the canonical CRS, so delete `IA/canonical_mosaic/` before changing it.
+- **What is fetched** (`src/utils/iowa_eagleview.py`):
+  - z20 RGB PNG tiles (~0.37 ft at Iowa latitudes; z21 is upsampled), resampled to 0.5 ft by the chip warp. IA chips are 3-band.
+  - 8192 px raw tiles on the WMTS grid (`ia_ev_3857_z20_{x}_{y}.tif`), sparse, with a `VALID_WINDOWS` tag.
+  - Near the NHD mask only once `IA/nhd_mask/nhd_mask_ia.*` exists. Until then the whole county is fetched (Cedar: ~1.9M tiles, ~3 h) and `pipeline_IA.ipynb` runs inference without `--mask_path`. `run_statewide_inference.py` requires the mask.
+- **Service quirks:** inside a layer's extent, missing imagery is HTTP 500 with an empty body (treated as "no imagery", not retried); `TileMatrixSetLimits` rows/cols are transposed; urllib's User-Agent gets 403. Throughput is ~200 tiles/s at the default 48 concurrent requests (`EAGLEVIEW_CONCURRENCY`).
 
 ---
 

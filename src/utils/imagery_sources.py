@@ -28,9 +28,16 @@ def _illinois_isgs(county: str, dest_dir: Path, *, max_workers: int, imagery_yea
     return download_6in_tiles(county, dest_dir, max_workers=max_workers, imagery_year=imagery_year)
 
 
+def _iowa_eagleview(county: str, dest_dir: Path, *, max_workers: int, imagery_year: Optional[int]) -> Dict:
+    from utils.iowa_eagleview import download_6in_tiles
+
+    return download_6in_tiles(county, dest_dir, max_workers=max_workers, imagery_year=imagery_year)
+
+
 _FETCHERS = {
     "indiana_gis": _indiana_gis,
     "illinois_isgs": _illinois_isgs,
+    "iowa_eagleview": _iowa_eagleview,
 }
 
 

@@ -20,7 +20,8 @@
 - Everything state-specific lives in `src/utils/states.py` (`StateConfig`, paths,
   S3 keys). One notebook per state: `notebooks/pipeline_{STATE}.ipynb`.
 - Raw imagery fetchers: `src/utils/imagery_sources.py` dispatches on
-  `StateConfig.imagery_source` (IN -> `indiana_cogs.py`). A fetcher writes GeoTIFF tiles
+  `StateConfig.imagery_source` (IN -> `indiana_cogs.py`, IL -> `illinois_isgs.py`,
+  IA -> `iowa_eagleview.py`). A fetcher writes GeoTIFF tiles
   in any projected CRS into `dest_dir` and returns `{"year", "failed", ...}`.
 - Chips: `src/utils/prepare_reprojected_tiles.py` (driver `scripts/prepare_canonical_mosaic.py`).
   Raw tiles grouped by native EPSG -> VRT mosaic -> warped VRT in the state's canonical
@@ -91,3 +92,40 @@
   Kane 4%, Kendall 20%.
 - Server is a university host; it timed out under long sequential catalog paging.
   Use retries/backoff and modest concurrency.
+
+## Iowa (skeleton, EVALUATING imagery) - set up 2026-11-06
+- `StateConfig` IA: FIPS 19, 99 counties (TIGER 2024), `imagery_source="iowa_eagleview"`,
+  canonical CRS **EPSG:3418 (Iowa South ftUS), provisional** - the user hasn't decided.
+  Either Iowa zone is within 0.08% scale error statewide. Chip S3 keys omit the canonical
+  CRS, so purge `IA/canonical_mosaic/` before changing it.
+- Imagery: EagleView (Pictometry CONNECT) WMTS **trial endpoint, Cedar County only**; the org
+  is deciding whether to buy. The URL embeds an account key: never commit it. It lives in
+  `$EAGLEVIEW_WMTS_URL` or `data/IA/eagleview_wmts_url.txt` (git-ignored).
+  - Layers per county x year ("IACEDA26-MOSAICS (IACEDA003) (2026 EagleView Mosaic)"):
+    Cedar has 2016/2019/2023/2026 (spring leaf-off). The 2008 "Custom Mosaic" is
+    non-Pictometry and is skipped.
+  - EPSG:3857 / GoogleMapsCompatible only, 256 px RGB PNG, no alpha. z20 = ~0.37 ft at Iowa
+    latitudes; z21 (2026) is visibly upsampled; z19 = 0.73 ft is too coarse. Fetch z20; the chip
+    warp (cubic) resamples to 0.5 ft.
+  - Quirks: missing imagery inside a layer's extent = HTTP 500 with an empty body (CloudFront),
+    and 404 outside it; `utils.common.make_session()` would retry those 8x, so the fetcher uses
+    its own session. `TileMatrixSetLimits` rows/cols are transposed. urllib's UA gets 403.
+  - Throughput scales with concurrency: ~250 tiles/s at 64, no throttling seen. Default is 48
+    (`EAGLEVIEW_CONCURRENCY`).
+- No IA NHD mask yet (user: "later"). The fetcher becomes mask-aware automatically once
+  `IA/nhd_mask/nhd_mask_ia.*` is in S3; until then it fetches the whole county (Cedar ~1.9M
+  tiles, ~3 h). `pipeline_IA.ipynb` drops `--mask_path` when the mask is missing;
+  `run_statewide_inference.py` still requires it.
+- Scratch end-to-end test (2026-11-06, no S3 writes; output in `outputs/IA/_test_eagleview/`):
+  - 2x2 chips (8192 ft square) near -91.00, 41.85 in Cedar, 2026 layer. Fetch: 9088 tiles in 44 s,
+    0 empty/failed. Chips: 3-band EPSG:3418, 0.5 ft, no NoData, seamless.
+  - Inference (4 GPUs, no NHD mask) took 61 s: 31 detections (27 Bank_Erosion along channels,
+    3 Tile_Outlet, 1 Tile_Inlet). Bank erosion looked right; tile classes need a visual check.
+- Cedar full test run (2026-11-06) with a Cedar-only test NHD mask from the user (`CedarMask80`,
+  5034 polygons, UTM 15N), installed LOCALLY ONLY as `data/IA/nhd_mask/nhd_mask_ia.*` (not in S3;
+  other IA counties would fetch nothing until it's replaced by a statewide mask):
+  - Driver: `run_statewide_inference.py --state IA --counties Cedar --out_dir outputs/IA/_test_inference`. Took 3.2 h end to end.
+  - Mask-aware fetch: 1582 raw tiles / 12776 blocks (43% of the county), ~215 tiles/s, 0 failed. 1000 chips (3 blank, all far from the mask).
+  - Inference took 44 min: 2685 detections (461 per 100 sq mi, median score 0.94). Classes: Bank_Erosion 2375,
+    Tile_Outlet 126, Spillway 90, Tile_Inlet 58, Culvert_Structure 36.
+  - Chips/manifest (provisional EPSG:3418) and raw trial imagery are in S3 under `IA/`. Detections were not uploaded.
