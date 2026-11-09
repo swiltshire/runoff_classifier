@@ -29,6 +29,12 @@
   `canonical_mosaic/{native_epsg}/chips/chip_{native_epsg}_r{row}_c{col}.tif`, plus
   per-county manifests. Raw tiles are archived to `{STATE}/raw_tile_archive/{county}/`
   and deleted locally. Pixel value 0 in all bands = NoData.
+- GDAL applies nodata 0 **per band**, so a real pixel such as (3, 2, 0) shows blue as NoData
+  (white in ArcGIS). Both the IA and IL fetchers lift any 0 channel of a real pixel to 1, and
+  `_crop_and_cache_chip` does the same via `lift_zero_channels()` for chips cut from older raw
+  tiles. Chips cached before 2026-11-09 are fixed in place with
+  `scripts/repair_zero_channel_chips.py` (resumable journal in `outputs/{STATE}/logs/`).
+  Inference reads raw values without masking, so detections are unaffected (0 vs 1 out of 255).
 - Inference: `scripts/inference.py` / `scripts/run_statewide_inference.py`; uses bands
   1-3 (RGB) of the 4-band chips.
 

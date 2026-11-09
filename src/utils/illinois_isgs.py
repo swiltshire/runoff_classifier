@@ -397,6 +397,10 @@ def _export_block(session: requests.Session, job: TileJob, row: int, col: int):
                 arr = ds.read()
             if arr.shape != shape or arr.dtype != np.uint8:
                 raise RuntimeError(f"unexpected block array {arr.shape} {arr.dtype}")
+            # Nodata 0 is per band in GDAL: lift zero channels of real pixels
+            # to 1 so e.g. (3, 2, 0) doesn't render blue as NoData. All-zero
+            # pixels are outside the raster and stay NoData.
+            arr[(arr == 0) & arr.any(axis=0)] = 1
             return arr
         except (requests.RequestException, ValueError, RuntimeError, OSError) as e:
             last = e

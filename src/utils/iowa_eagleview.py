@@ -43,8 +43,9 @@ What we fetch:
   grid, written as sparse GeoTIFFs (internal tiling == WMTS tiles, nodata 0;
   unfetched or empty WMTS tiles take no disk space). Blocks that got imagery
   are listed in VALID_WINDOWS so the chip pipeline only claims chips there.
-- Pixel value 0 in all bands is NoData downstream; real all-black pixels are
-  lifted to 1 so they can't punch holes in the imagery.
+- Pixel value 0 in all bands is NoData downstream. GDAL applies nodata 0 per
+  band, so every real 0 channel value is lifted to 1 (otherwise a dark pixel
+  like (28, 12, 0) renders with blue as NoData).
 - When several layers of the chosen year intersect a county (e.g. after a
   statewide purchase, neighboring counties' layers), each tile is taken from
   the layer covering most of the county, falling back to the others only
@@ -419,7 +420,9 @@ def _get_tile_once(session: requests.Session, url: str):
     else:
         rgb = np.asarray(im.convert("RGB")).copy()
         transparent = None
-    rgb[(rgb == 0).all(axis=-1)] = 1
+    # NoData 0 is per band in GDAL, so ANY zero channel must be lifted, not
+    # just all-black pixels, or e.g. (28, 12, 0) shows blue as NoData.
+    rgb[rgb == 0] = 1
     if transparent is not None:
         rgb[transparent] = 0
     return rgb

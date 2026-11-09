@@ -590,6 +590,47 @@ def build_warped_vrt(ctx: ChipContext, native_vrt: Path, epsg_code: str) -> Path
 # current mosaic rather than trusted blindly.
 # ---------------------------------------------------------------------
 
+def lift_zero_channels(path: Path, arr: np.ndarray = None) -> int:
+    """Rewrite `path` with every 0 channel of a non-NoData pixel set to 1.
+
+    GDAL nodata is per band, so with nodata 0 a real dark pixel such as
+    (3, 2, 0) renders with its blue band as NoData (white in ArcGIS). Only
+    all-band-zero pixels are meant to be NoData. Returns the number of pixels
+    changed (0 = file untouched). No-op for rasters whose nodata isn't 0.
+    """
+    with rasterio.open(path) as src:
+        if src.nodata != 0:
+            return 0
+        if arr is None:
+            arr = src.read()
+        fix = (arr == 0) & arr.any(axis=0)
+        n = int(fix.any(axis=0).sum())
+        if n == 0:
+            return 0
+        profile = src.profile
+        profile.update(BIGTIFF="IF_SAFER")
+        colorinterp = src.colorinterp
+        tags = src.tags()
+        descriptions = src.descriptions
+    arr = arr.copy()
+    arr[fix] = 1
+    tmp = path.with_name(path.name + f".lift{os.getpid()}")
+    try:
+        with rasterio.open(tmp, "w", **profile) as dst:
+            dst.write(arr)
+            dst.colorinterp = colorinterp
+            if tags:
+                dst.update_tags(**tags)
+            for i, d in enumerate(descriptions, start=1):
+                if d:
+                    dst.set_band_description(i, d)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    return n
+
+
 def is_fully_blank(path: Path) -> bool:
     """True if every pixel in `path` is NoData (or exactly zero, when no
     NoData value is set) across all bands."""
@@ -668,7 +709,11 @@ def _crop_and_cache_chip(job: Dict) -> Dict[str, int]:
             # Verify the freshly-written file reads back cleanly before
             # trusting it (e.g. a delayed disk-full error only surfaced at close()).
             with rasterio.open(tmp_path) as _verify_src:
-                _verify_src.read()
+                _verify_arr = _verify_src.read()
+            # Raw tiles fetched before their fetcher lifted zero channels
+            # still carry them; fix here so every new chip is clean.
+            lift_zero_channels(tmp_path, _verify_arr)
+            del _verify_arr
 
             os.replace(tmp_path, local_path)
         finally:
