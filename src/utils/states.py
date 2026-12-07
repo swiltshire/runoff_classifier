@@ -132,6 +132,36 @@ _IA_COUNTIES = (
     'Winneshiek', 'Woodbury', 'Worth', 'Wright',
 )
 
+# TIGER 2024 county list (STATEFP 39).
+_OH_COUNTIES = (
+    'Adams', 'Allen', 'Ashland', 'Ashtabula', 'Athens', 'Auglaize', 'Belmont', 'Brown',
+    'Butler', 'Carroll', 'Champaign', 'Clark', 'Clermont', 'Clinton', 'Columbiana',
+    'Coshocton', 'Crawford', 'Cuyahoga', 'Darke', 'Defiance', 'Delaware', 'Erie',
+    'Fairfield', 'Fayette', 'Franklin', 'Fulton', 'Gallia', 'Geauga', 'Greene',
+    'Guernsey', 'Hamilton', 'Hancock', 'Hardin', 'Harrison', 'Henry', 'Highland',
+    'Hocking', 'Holmes', 'Huron', 'Jackson', 'Jefferson', 'Knox', 'Lake', 'Lawrence',
+    'Licking', 'Logan', 'Lorain', 'Lucas', 'Madison', 'Mahoning', 'Marion', 'Medina',
+    'Meigs', 'Mercer', 'Miami', 'Monroe', 'Montgomery', 'Morgan', 'Morrow', 'Muskingum',
+    'Noble', 'Ottawa', 'Paulding', 'Perry', 'Pickaway', 'Pike', 'Portage', 'Preble',
+    'Putnam', 'Richland', 'Ross', 'Sandusky', 'Scioto', 'Seneca', 'Shelby', 'Stark',
+    'Summit', 'Trumbull', 'Tuscarawas', 'Union', 'Van Wert', 'Vinton', 'Warren',
+    'Washington', 'Wayne', 'Williams', 'Wood', 'Wyandot',
+)
+
+# TIGER 2024 county list (STATEFP 55).
+_WI_COUNTIES = (
+    'Adams', 'Ashland', 'Barron', 'Bayfield', 'Brown', 'Buffalo', 'Burnett', 'Calumet',
+    'Chippewa', 'Clark', 'Columbia', 'Crawford', 'Dane', 'Dodge', 'Door', 'Douglas',
+    'Dunn', 'Eau Claire', 'Florence', 'Fond du Lac', 'Forest', 'Grant', 'Green',
+    'Green Lake', 'Iowa', 'Iron', 'Jackson', 'Jefferson', 'Juneau', 'Kenosha', 'Kewaunee',
+    'La Crosse', 'Lafayette', 'Langlade', 'Lincoln', 'Manitowoc', 'Marathon', 'Marinette',
+    'Marquette', 'Menominee', 'Milwaukee', 'Monroe', 'Oconto', 'Oneida', 'Outagamie',
+    'Ozaukee', 'Pepin', 'Pierce', 'Polk', 'Portage', 'Price', 'Racine', 'Richland', 'Rock',
+    'Rusk', 'Sauk', 'Sawyer', 'Shawano', 'Sheboygan', 'St. Croix', 'Taylor', 'Trempealeau',
+    'Vernon', 'Vilas', 'Walworth', 'Washburn', 'Washington', 'Waukesha', 'Waupaca',
+    'Waushara', 'Winnebago', 'Wood',
+)
+
 STATES = {
     "IN": StateConfig(
         code="IN", name="Indiana", fips="18", counties=_IN_COUNTIES,
@@ -161,6 +191,30 @@ STATES = {
         # EagleView WMTS (EVALUATION - Cedar County trial endpoint only; see
         # utils/iowa_eagleview.py).
         imagery_source="iowa_eagleview",
+    ),
+    "OH": StateConfig(
+        code="OH", name="Ohio", fips="39", counties=_OH_COUNTIES,
+        # NAD83(HARN) / Ohio North (ftUS) - the OSIP service's own CRS; South-zone
+        # county rasters (EPSG:3754) are warped into it. Must stay fixed once
+        # OH chips exist.
+        canonical_crs="EPSG:3753",
+        # OGRIP OSIP most-current imagery, one county-wide raster per county
+        # (mixed years/resolutions), RGB at 0.5 ft, fetched only near the NHD
+        # mask (see utils/ohio_osip.py).
+        imagery_source="ohio_osip",
+    ),
+    "WI": StateConfig(
+        code="WI", name="Wisconsin", fips="55", counties=_WI_COUNTIES,
+        # NAD83(HARN) / Wisconsin Central (ftUS): same datum as the DNR service's
+        # EPSG:3071 (WTM, meters - not allowed as canonical), scale error
+        # -0.006%..+0.08% statewide. The server exports directly in this CRS.
+        # Chip S3 keys don't include the canonical CRS, so if this changes after
+        # WI chips exist, delete WI/canonical_mosaic/ first.
+        canonical_crs="EPSG:2929",
+        # WI DNR latest leaf-off ImageServer (WROC 2018-2025, one acquisition per
+        # county, 3-12 inch), RGB at 0.5 ft, fetched only near the NHD mask
+        # (see utils/wisconsin_dnr.py).
+        imagery_source="wisconsin_dnr",
     ),
 }
 

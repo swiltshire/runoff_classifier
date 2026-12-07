@@ -7,6 +7,8 @@ Object detection / instance segmentation model (torchvision Faster R-CNN / Mask 
   - **Indiana (IN)** is fully supported.
   - **Illinois (IL)**: imagery from ISGS's 2025 statewide acquisition, fetched only near the NHD mask (see [Illinois imagery](#illinois-imagery)).
   - **Iowa (IA)**: skeleton, **evaluating** EagleView imagery on a Cedar County trial endpoint (see [Iowa imagery](#iowa-imagery-evaluation)).
+  - **Ohio (OH)**: OGRIP OSIP most-current imagery, one county-wide raster per county (mixed years), fetched only near the NHD mask (see [Ohio imagery](#ohio-imagery)).
+  - **Wisconsin (WI)**: set up, **waiting for the NHD mask**. WI DNR leaf-off imagery (WROC 2018-2025, one acquisition per county), fetched only near the NHD mask (see [Wisconsin imagery](#wisconsin-imagery)).
 
 Everything state-specific comes from one place, [src/utils/states.py](src/utils/states.py): county lists, FIPS, canonical CRS, imagery source, and every local path and S3 key. No function has a default state, because many county names (Lake, Clark, Jackson, Marion, ... 43 in IN/IL alone) exist in more than one state.
 
@@ -23,6 +25,8 @@ The pipeline runs on SageMaker. Long-running stages have CLI scripts meant to be
 | [pipeline_IN.ipynb](notebooks/pipeline_IN.ipynb) | Indiana inference pipeline. |
 | [pipeline_IL.ipynb](notebooks/pipeline_IL.ipynb) | Illinois inference pipeline (identical to IN except `STATE`; diverge as IL needs). |
 | [pipeline_IA.ipynb](notebooks/pipeline_IA.ipynb) | Iowa inference pipeline (copy of IL; runs inference without `--mask_path` until the IA NHD mask exists). |
+| [pipeline_OH.ipynb](notebooks/pipeline_OH.ipynb) | Ohio inference pipeline (copy of IL with `STATE = "OH"`). |
+| [pipeline_WI.ipynb](notebooks/pipeline_WI.ipynb) | Wisconsin inference pipeline (copy of OH with `STATE = "WI"`). |
 
 ### train.ipynb
 1. **Setup**: `TRAIN_STATE`, `MODEL_NAME`, and the default training counties.
@@ -74,12 +78,14 @@ outputs/
 ### Code
 ```
 src/utils/
-├── states.py                      # StateConfig registry (IN, IL, IA) + every path / S3 key + DEFAULT_INFER_CONFIG
+├── states.py                      # StateConfig registry (IN, IL, IA, OH, WI) + every path / S3 key + DEFAULT_INFER_CONFIG
 ├── common.py                      # project_root, safe_name, normalize_county_key, HTTP session, imagery-year CSV loader
-├── imagery_sources.py             # per-state raw tile fetcher dispatch (IN -> indiana_cogs; IL -> illinois_isgs; IA -> iowa_eagleview)
+├── imagery_sources.py             # per-state raw tile fetcher dispatch (IN -> indiana_cogs; IL -> illinois_isgs; IA -> iowa_eagleview; OH -> ohio_osip; WI -> wisconsin_dnr)
 ├── indiana_cogs.py                # Indiana ArcGIS tile-footprint service: year selection + 6-inch tile download
 ├── illinois_isgs.py               # Illinois ISGS 2025 ImageServers: mask-aware RGB tile download
 ├── iowa_eagleview.py              # Iowa EagleView WMTS (EPSG:3857, z20): layer/year selection + sparse RGB tile download
+├── ohio_osip.py                   # Ohio OSIP ImageServer: per-county raster selection + mask-aware RGB tile download
+├── wisconsin_dnr.py               # Wisconsin DNR leaf-off ImageServer: per-county year/resolution lookup + mask-aware RGB tile download
 ├── prepare_reprojected_tiles.py   # state-aware mosaic-then-reproject canonical chip pipeline, manifests
 ├── prepare_multicounty_training.py
 ├── county_boundaries.py           # TIGER/Line county boundaries (state FIPS required)
@@ -250,6 +256,29 @@ nohup python -u scripts/run_statewide_inference.py --state IN \
   - 8192 px raw tiles on the WMTS grid (`ia_ev_3857_z20_{x}_{y}.tif`), sparse, with a `VALID_WINDOWS` tag.
   - Near the NHD mask only once `IA/nhd_mask/nhd_mask_ia.*` exists. Until then the whole county is fetched (Cedar: ~1.9M tiles, ~3 h) and `pipeline_IA.ipynb` runs inference without `--mask_path`. `run_statewide_inference.py` requires the mask.
 - **Service quirks:** inside a layer's extent, missing imagery is HTTP 500 with an empty body (treated as "no imagery", not retried); `TileMatrixSetLimits` rows/cols are transposed; urllib's User-Agent gets 403. Throughput is ~200 tiles/s at the default 48 concurrent requests (`EAGLEVIEW_CONCURRENCY`).
+
+### Ohio imagery
+
+- **Source:** OGRIP "Ohio Statewide Imagery Program" most-current dynamic ImageServer, `https://maps.ohio.gov/image/rest/services/osip_most_current/ImageServer` (public, no token). It holds one raster per county acquisition (2017-2026, 6/3/1.5/1-inch), plus partial city/area overlays and inactive superseded rasters. Each raster is natively EPSG:3753 (Ohio North ftUS) or EPSG:3754 (Ohio South ftUS).
+- **Canonical CRS:** EPSG:3753 (NAD83(HARN) / Ohio North ftUS), the service's own CRS. South-zone rasters are warped into it during chip prep.
+- **Raster per county:** the newest active raster covering (nearly) the whole county, chosen by footprint overlap. Partial overlays are ignored, so each county has one year and no seams. A year in `OH/training_county_imagery_years.csv` overrides the choice.
+- **What is fetched** (`src/utils/ohio_osip.py`):
+  - RGB (the service never returns NIR), lossless, at 0.5 ft in the raster's native CRS. For 3-inch and finer counties the server returns its pre-built 6-inch overview.
+  - Only 1000 ft blocks within 300 ft of the NHD mask and touching the county (+300 ft). Pixels outside the buffered county are NoData, so neighboring counties' imagery (other years) isn't fetched twice.
+  - Sparse GeoTIFFs on a 5000 ft grid (`oh_{epsg}_{x}{y}.tif`) with a `VALID_WINDOWS` tag. Tags record the raster; tiles from a different raster or settings are re-fetched.
+- **Throughput:** ~16 Mpx/s at the default 16 concurrent requests (`OSIP_CONCURRENCY` overrides).
+
+### Wisconsin imagery
+
+- **Source:** WI DNR "Latest Leaf-Off" dynamic ImageServer, `https://dnrmaps.wi.gov/arcgis_image/rest/services/DW_Imagery/EN_Image_Basemap_Latest_Leaf_Off/ImageServer` (public, no token). It is one seamless 3-band mosaic stored in EPSG:3071 (NAD83(HARN) / WTM, meters) of WROC spring leaf-off county acquisitions (2018-2025) plus Door County 2021. The companion index layer `EN_Image_Basemap_Latest_Leaf_Off_Index/MapServer/0` gives each county's year and native resolution.
+- **Resolution:** 64 of 72 counties are 6-inch or finer (11 are 3-inch). Door is 9-inch. Chippewa, Douglas, Green, Kenosha, Kewaunee, Milwaukee and Sheboygan are 12-inch; they're upsampled to 0.5 ft with a warning, so expect weaker detections there. The public WisconsinView/GeoData@Wisconsin WROC 2023-25 downloads are 12-inch resampled mosaics and aren't used.
+- **Canonical CRS:** EPSG:2929 (NAD83(HARN) / Wisconsin Central ftUS): same datum as the service, scale error -0.006%..+0.08% statewide. Northings are negative south of ~43.8N, so tile names and chip rows can be negative.
+- **What is fetched** (`src/utils/wisconsin_dnr.py`):
+  - RGB, lossless, at 0.5 ft, requested directly in EPSG:2929 (the server reprojects from WTM). Tiles sit on the canonical chip grid, so chips are pixel-identical to the raw tiles.
+  - Only 1000 ft blocks within 300 ft of the NHD mask and touching the county (+300 ft); pixels outside the buffered county are NoData. **The NHD mask is required** (`WI/nhd_mask/nhd_mask_wi.*`); without it the fetcher refuses to run.
+  - Sparse GeoTIFFs on a 5000 ft grid (`wi_2929_{x_kft}_{y_kft}.tif`) with a `VALID_WINDOWS` tag. Tags record the county's imagery year and settings; a mismatch triggers a re-fetch.
+  - The service has one acquisition per county, so a year in `WI/training_county_imagery_years.csv` can only confirm it (a mismatch is an error).
+- **Throughput:** latency-bound: ~0.3 Mpx/s per request, 3.5 Mpx/s at 16 concurrent, 7.6 Mpx/s at 48 (2026-12-07). Default 32 concurrent requests (`WI_DNR_CONCURRENCY` overrides; the pipeline's `--max_workers` is ignored).
 
 ---
 

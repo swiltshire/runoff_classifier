@@ -34,10 +34,24 @@ def _iowa_eagleview(county: str, dest_dir: Path, *, max_workers: int, imagery_ye
     return download_6in_tiles(county, dest_dir, max_workers=max_workers, imagery_year=imagery_year)
 
 
+def _ohio_osip(county: str, dest_dir: Path, *, max_workers: int, imagery_year: Optional[int]) -> Dict:
+    from utils.ohio_osip import download_6in_tiles
+
+    return download_6in_tiles(county, dest_dir, max_workers=max_workers, imagery_year=imagery_year)
+
+
+def _wisconsin_dnr(county: str, dest_dir: Path, *, max_workers: int, imagery_year: Optional[int]) -> Dict:
+    from utils.wisconsin_dnr import download_6in_tiles
+
+    return download_6in_tiles(county, dest_dir, max_workers=max_workers, imagery_year=imagery_year)
+
+
 _FETCHERS = {
     "indiana_gis": _indiana_gis,
     "illinois_isgs": _illinois_isgs,
     "iowa_eagleview": _iowa_eagleview,
+    "ohio_osip": _ohio_osip,
+    "wisconsin_dnr": _wisconsin_dnr,
 }
 
 

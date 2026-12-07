@@ -21,7 +21,7 @@
   S3 keys). One notebook per state: `notebooks/pipeline_{STATE}.ipynb`.
 - Raw imagery fetchers: `src/utils/imagery_sources.py` dispatches on
   `StateConfig.imagery_source` (IN -> `indiana_cogs.py`, IL -> `illinois_isgs.py`,
-  IA -> `iowa_eagleview.py`). A fetcher writes GeoTIFF tiles
+  IA -> `iowa_eagleview.py`, OH -> `ohio_osip.py`, WI -> `wisconsin_dnr.py`). A fetcher writes GeoTIFF tiles
   in any projected CRS into `dest_dir` and returns `{"year", "failed", ...}`.
 - Chips: `src/utils/prepare_reprojected_tiles.py` (driver `scripts/prepare_canonical_mosaic.py`).
   Raw tiles grouped by native EPSG -> VRT mosaic -> warped VRT in the state's canonical
@@ -135,3 +135,84 @@
   - Inference took 44 min: 2685 detections (461 per 100 sq mi, median score 0.94). Classes: Bank_Erosion 2375,
     Tile_Outlet 126, Spillway 90, Tile_Inlet 58, Culvert_Structure 36.
   - Chips/manifest (provisional EPSG:3418) and raw trial imagery are in S3 under `IA/`. Detections were not uploaded.
+
+## Ohio (in progress) - set up 2026-11-25
+- `StateConfig` OH: FIPS 39, 88 counties (TIGER 2024), canonical CRS **EPSG:3753** (Ohio North ftUS,
+  the service's own CRS), `imagery_source="ohio_osip"` (`src/utils/ohio_osip.py`).
+- NHD mask in S3: `OH/nhd_mask/nhd_mask_oh.*` (uploaded by the user 2026-11-25). It has 95k Polygon Z features
+  in EPSG:3857; the fetcher queries it via a spatial index.
+- User decisions (2026-11-25):
+  - (1) one raster per county: the newest raster covering the whole county; partial overlays are ignored.
+  - (3) EPSG:3753.
+  - (4) 3-inch and finer counties use the server's 6-inch overview (fast) rather than native download plus local resampling.
+  - (5) test Wood, then Hardin.
+  - (6) concurrency to be tuned from the tests.
+- Imagery: `https://maps.ohio.gov/image/rest/services/osip_most_current/ImageServer` (public).
+  - 97 active (Category=1) rasters: 83 county codes plus `COLUMBUS_2025` (Franklin), plus partial overlays (`LOG_2025`, `HAN_2025`, Mansfield 1in, Dublin, Avon, Monroe city). 28 are inactive (Category=5).
+  - Names carry the year (`woo_2025`, `har_2024_3in`, `san_2020_1_5in`). Native CRS and pixel size come from item `/info`.
+  - `exportImage` with `esriMosaicLockRaster` works even though the service only advertises ByAttribute. Outside the locked raster pixels are 0.
+  - Max request is 15000x4100 px. Asking for 0.5 ft over a finer raster returns the 6-inch overview, and `interpolation` is ignored.
+  - The cached tile service (`osip_most_current_cache`) is web-mercator JPEG, so it is rejected.
+- Selection is by footprint coverage of the TIGER polygon. A raster qualifies at >= 98% of the best raster's coverage; Lake Erie counties' polygons include water, so Lake is only 27%.
+  - Ties go to the newest year, then the finer resolution.
+  - The statewide dry run picked one raster per county as expected: Columbiana col_2025 over col_2017, Logan log_2019_3in over the partial LOG_2025, Franklin COLUMBUS_2025, Sandusky SAN_2025 (1.5in).
+  - **Fairfield `fai_2025` reports a 1 ft native pixel** (coarser than 6-inch; the 2024 3in raster is inactive). Worth checking before trusting Fairfield results.
+- Fetch: 5000 ft tiles in the raster's native CRS. Only 1000 ft blocks within 300 ft of the mask AND touching the county
+  +300 ft are fetched. Pixels outside the buffered county are zeroed, so border chips mostly carry each county's own year.
+  - Tile files are `oh_{epsg}_{x}{y}.tif`; tags record the raster. A different raster or setting triggers a re-fetch, and stale `oh_*.tif` files are deleted.
+
+- Throughput (2026-11-25):
+  - Wood (native 6in): 22.9 Mpx/s at 16 concurrent.
+  - Hardin (3in, served from the 6-inch overview) benchmark: 11.2-11.4 Mpx/s at 16 and 11.7-11.8 at 32. Doubling concurrency gains nothing, so the cap stays at 16.
+  - Overview counties fetch at about half the speed of native 6-inch counties.
+- Wood end-to-end test (2026-11-25, `outputs/OH/_test_inference/`):
+  - woo_2025, 9598 blocks fetched in 27.9 min, 0 failed. 1026 chips (EPSG:3753); chip stage ~35 min.
+  - Inference took 57 min (mask caches were already built by an interrupted first run, so they were reused).
+  - 1848 detections (298 per 100 sq mi, median score 0.95): Tile_Outlet 1081, Bank_Erosion 675, Culvert 62, Spillway 24, Tile_Inlet 6.
+  - Tile_Outlet-heavy, unlike IA/IL (Bank_Erosion-heavy). This is plausible for tiled lake-plain farmland but worth a visual check.
+- Bug fixed during the Hardin test: fetch threads shared one prepared shapely geometry. GEOS builds prepared indexes lazily, so the threads raced and segfaulted (prefetch exit -11).
+  - Each tile now gets its own unprepared county clip, built in the main thread.
+  - Completed tiles were skipped on resume.
+- Hardin end-to-end test (2026-11-25, `outputs/OH/_test_inference/`):
+  - har_2024_3in served from the 6-inch overview, 5601 blocks at ~12 Mpx/s. 826 chips; chip stage 24.5 min including the end of the fetch.
+  - Inference took 27 min: 1342 detections (285 per 100 sq mi, median score 0.95): Bank_Erosion 1164, Culvert 85, Tile_Outlet 48, Spillway 30, Tile_Inlet 15.
+  - The rate is similar to Wood, but the class mix is the opposite (Wood is Tile_Outlet-heavy). Visually check Wood's Tile_Outlets.
+- Blank edge chips (Wood 5, Hardin 17): VALID_WINDOWS used to list whole 1000 ft blocks, while pixels outside county+300 ft are zeroed, so edge blocks claimed empty chip cells.
+  - Fixed: each window is now the pixel bbox of the block's clipped area. A geometry check showed the fix drops exactly those 22 cells and nothing else.
+  - The 22 blank chips are still in S3 and the Wood/Hardin manifests. They're harmless (blank cache hits are re-cropped automatically).
+- SageMaker auto-stop kills detached runs: the space's idle check polls the code editor's `/api/idle`,
+  which reads `/tmp/.sagemaker-last-active-timestamp`. Remote-SSH sessions and background jobs don't
+  update it (the 2026-11-28 OH statewide attempt died ~2.2 h in this way). `scripts/sagemaker_keepalive.sh`
+  refreshes the file every 5 min while run_statewide_inference/prepare_canonical_mosaic is alive;
+  launch it detached next to every statewide run.
+
+## Wisconsin (set up, NOT RUN - waiting for the NHD mask) - set up 2026-12-07
+- `StateConfig` WI: FIPS 55, 72 counties (TIGER 2024), canonical CRS **EPSG:2929** (NAD83(HARN) / Wisconsin
+  Central ftUS), `imagery_source="wisconsin_dnr"` (`src/utils/wisconsin_dnr.py`), `notebooks/pipeline_WI.ipynb`
+  (copy of OH, only cells 0 and 2 differ).
+- User (2026-12-07): the mask will be uploaded to `WI/nhd_mask/nhd_mask_wi.*` in S3 later; don't run anything until then.
+  The fetcher raises FileNotFoundError without it (no whole-county fallback).
+- Imagery source search (2026-12-07):
+  - WI DNR `DW_Imagery/EN_Image_Basemap_Latest_Leaf_Off/ImageServer` (public) is the only open statewide 6-inch-class source.
+  - WisconsinView / GeoData@Wisconsin WROC 2023-25 downloads are 12-inch resampled mosaics. GeoData@Wisconsin's
+    search is behind a Cloudflare challenge; its metadata is on GitHub in `OpenGeoMetadata/edu.wisc`.
+  - NAIP is too coarse.
+- DNR service facts:
+  - One seamless 3-band U8 mosaic, EPSG:3071 (WTM, meters). The catalog is 4 regional mosaics plus overview items,
+    so there's no per-raster selection and no LockRaster.
+  - Year/resolution per county come from `EN_Image_Basemap_Latest_Leaf_Off_Index/MapServer/0`, matched spatially by
+    largest overlap. Index names differ from TIGER ("Saint Croix"), and Great Lakes counties' coverage is 20-90% because
+    TIGER includes the lake. All 72 counties resolve one-to-one.
+  - Years 2018-2024. Resolution: 3-inch (11), 6-inch (53), 9-inch (Door), 12-inch (Chippewa, Douglas, Green, Kenosha,
+    Kewaunee, Milwaukee, Sheboygan). Coarser counties are fetched anyway with a warning.
+  - `exportImage` accepts bboxSR/imageSR=2929 and returns the exact requested extent, so the fetcher requests the
+    canonical CRS directly (bilinear). Verified chips are pixel-identical to the raw tiles (no second resample).
+  - Latency-bound: ~0.3 Mpx/s per 4 Mpx request (5-17 s each), 3.5 Mpx/s at 16 concurrent, 7.6 at 48. The default is 32
+    (`WI_DNR_CONCURRENCY`); `max_workers` is ignored, as for IA.
+- EPSG:2929 has negative northings south of ~43.8N. Tile names are `wi_2929_{x_kft}_{y_kft}.tif` (signed), and chip rows
+  go negative (`chip_2929_r-87_c452.tif`); the grid math uses floor, so that's fine.
+- Scratch test (2026-12-07, synthetic mask on the Grant County east line, /tmp only, nothing in S3):
+  - 2 tiles / 12 blocks, county +300 ft clip and VALID_WINDOWS correct, rerun skipped both tiles.
+  - Local chip stages produced 2 chips identical to the raw tiles.
+- Rough statewide estimate: ~6e12 px at 0.5 ft for the whole state. If mask-aware is ~36% as in IL, that's ~3-5 days of
+  fetching (3.3 days at 7.6 Mpx/s, ~5 at the default 32).
